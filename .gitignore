@@ -1,0 +1,14 @@
+# Generated SQLite database and raw downloads
+data/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OS / editor artifacts
+.DS_Store
+*.swp

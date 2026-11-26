@@ -1,0 +1,8 @@
+# Runtime API server (api/server.py) uses Python 3.12 stdlib only.
+# Ingestion pipeline (cslib/pipeline.py) dependencies:
+requests>=2.31.0
+lxml>=5.0.0
+pypdf>=4.0.0
+
+# Development / testing:
+pytest>=8.0.0
