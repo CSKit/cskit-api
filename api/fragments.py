@@ -95,6 +95,11 @@ def _parse_fragment_spec(raw: str) -> Optional[FragmentSpec]:
     return FragmentSpec(fragment=s, cardinality=1)
 
 
+# Parsing time grows with the square of the length, so a long string of digits or numerals could
+# hold the interpreter for minutes. Real entries, even long lesson lists, are far shorter.
+MAX_CITATION_LEN = 500
+
+
 def _next_page_label(page_label: str) -> str:
     if page_label.isdigit():
         return str(int(page_label) + 1)
@@ -217,6 +222,8 @@ def parse_rich_citation(
     s = raw_entry.strip()
     if not s:
         return []
+    if len(s) > MAX_CITATION_LEN:
+        raise ValueError(f"Citation is too long (maximum {MAX_CITATION_LEN} characters)")
 
     work_hint: Optional[str] = None
     legacy_vol: str = ""

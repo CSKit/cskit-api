@@ -59,6 +59,8 @@ python3.12 -m api.server
 
 Then open `http://127.0.0.1:3230/` (or `http://127.0.0.1:3230/openapi.json`).
 
+**Limits per request:** 50 entries, 500 citations, 25,000 lines of text, and 500 characters per entry. A request over a limit gets a `400` that says which one. Requests are also rate limited per address. Behind a reverse proxy on the same machine, the server uses the last address in `X-Forwarded-For`, which is the one the proxy added.
+
 ### 3. CLI & Python Library
 
 ```bash
