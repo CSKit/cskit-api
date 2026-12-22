@@ -30,6 +30,7 @@ from cslib.textutil import format_page_line_range, join_lines_with_spans
 
 from . import __version__
 from .fragments import (
+    MAX_CITATION_LEN,
     RichCitation,
     apply_fragment_trims,
     format_legacy_citation_label,
@@ -44,6 +45,36 @@ JSONP_CALLBACK_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$.]{0,63}$")
 MAX_QUERY_LEN = 4096
 MAX_CITATIONS_PER_REQ = 50
 MAX_POST_BYTES = 65536
+# One entry can hold many citations ("Ps 1; 2; 3"), so the work behind a request is capped too.
+# A whole book of the Bible is about 2,500 lines.
+MAX_PARTS_PER_REQ = 500
+MAX_LINES_PER_REQ = 25000
+
+
+class RequestTooLarge(Exception):
+    """The request asks for more text than one response should carry."""
+
+
+class ResolveBudget:
+    """Counts the citations and lines resolved for one request and stops it at the limits."""
+
+    def __init__(self, lib: "ReadOnlyCSLibrary"):
+        self.lib = lib
+        self.parts = 0
+        self.lines = 0
+
+    def resolve(self, rich_list: List[RichCitation], expand_single_line: bool) -> List[Dict[str, Any]]:
+        self.parts += len(rich_list)
+        if self.parts > MAX_PARTS_PER_REQ:
+            raise RequestTooLarge(f"This request has too many citations (maximum {MAX_PARTS_PER_REQ})")
+        out = []
+        for rc in rich_list:
+            item = self.lib.resolve_rich(rc, expand_single_line=expand_single_line)
+            self.lines += len(item.get("lines") or [])
+            if self.lines > MAX_LINES_PER_REQ:
+                raise RequestTooLarge("This request asks for too much text. Split it into smaller requests")
+            out.append(item)
+        return out
 
 
 class RateLimiter:
@@ -323,6 +354,7 @@ def _clean_work_row(w: Dict[str, Any]) -> Dict[str, Any]:
 class CSKitAPIHandler(BaseHTTPRequestHandler):
     server_version = f"CSKitAPI/{__version__}"
     protocol_version = "HTTP/1.1"
+    timeout = 120  # seconds; drops stalled connections so they cannot use up the service's threads
 
     @property
     def lib(self) -> ReadOnlyCSLibrary:
@@ -342,8 +374,12 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
     def _client_ip(self) -> str:
         xff = self.headers.get("X-Forwarded-For", "")
         if xff and self.client_address[0] in ("127.0.0.1", "::1"):
-            return xff.split(",")[0].strip()
+            # Apache appends the address it saw. Everything before that is the caller's own claim.
+            return xff.split(",")[-1].strip()[:64]
         return self.client_address[0]
+
+    def _has_body(self) -> bool:
+        return self.headers.get("Content-Length", "0").strip() != "0" or "Transfer-Encoding" in self.headers
 
     def _common_headers(self, content_type: str, length: int, cache_seconds: int = 0) -> None:
         self.send_header("Content-Type", content_type)
@@ -354,6 +390,9 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-CSKit-API-Version", __version__)
+        if self._has_body():
+            # Unread body bytes must never be parsed as the next request on this connection.
+            self.send_header("Connection", "close")
         if cache_seconds > 0:
             self.send_header("Cache-Control", f"public, max-age={cache_seconds}")
         else:
@@ -440,6 +479,19 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._check_rate_limit():
             return
+        try:
+            self._dispatch_post()
+        except (RequestTooLarge, OverflowError) as exc:
+            self._send_error_json(400, self._limit_message(exc))
+        except Exception as exc:
+            log.exception("Unhandled error for POST %s: %s", self.path[:200], exc)
+            self._send_error_json(500, "Internal server error")
+
+    @staticmethod
+    def _limit_message(exc: Exception) -> str:
+        return str(exc) if isinstance(exc, RequestTooLarge) else "A number in this request is out of range"
+
+    def _dispatch_post(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path.rstrip("/") or "/"
         if path != "/v2/lesson":
@@ -462,6 +514,9 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
         if not isinstance(spec, dict) or not isinstance(spec.get("sections"), list):
             self._send_error_json(400, "Payload must be a JSON object with a 'sections' array")
             return
+        if any(isinstance(s, dict) and not isinstance(s.get("citations", []), list) for s in spec["sections"]):
+            self._send_error_json(400, "Each section's 'citations' must be an array of strings")
+            return
         total_cits = sum(len(s.get("citations", [])) for s in spec["sections"] if isinstance(s, dict))
         if total_cits > MAX_CITATIONS_PER_REQ:
             self._send_error_json(400, f"Maximum {MAX_CITATIONS_PER_REQ} citations per request")
@@ -469,6 +524,7 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
 
         expand = bool(spec.get("expand_single_line", False))
         aliases = self.lib.cached_work_aliases()
+        budget = ResolveBudget(self.lib)
         assembled_sections = []
         for sec in spec["sections"]:
             if not isinstance(sec, dict):
@@ -479,8 +535,7 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
                     continue
                 try:
                     rich_list = parse_rich_citation(cit_str, extra_works=aliases)
-                    for rc in rich_list:
-                        readings.append(self.lib.resolve_rich(rc, expand_single_line=expand))
+                    readings.extend(budget.resolve(rich_list, expand))
                 except ValueError as e:
                     readings.append({"requested": cit_str, "found": False, "error": str(e)})
             assembled_sections.append({"title": str(sec.get("title", "")), "readings": readings})
@@ -624,7 +679,7 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
 
             if path == "/v2/works":
                 tier_raw = q1("tier")
-                tier = int(tier_raw) if tier_raw.isdigit() else None
+                tier = int(tier_raw) if tier_raw.isdecimal() else None
                 author_q = q1("author").strip().lower()
                 prec_q = q1("precision").strip().lower()
                 works = [_clean_work_row(w) for w in self.lib.works(tier=tier)]
@@ -642,7 +697,7 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
                 return
 
             # /v2/works/kjv/book/{slug}/{chapter}
-            m_bible = re.fullmatch(r"/v2/works/kjv/book/([^/]+)/(\d+)", path)
+            m_bible = re.fullmatch(r"/v2/works/kjv/book/([^/]+)/(\d{1,4})", path)
             if m_bible:
                 book_slug = urllib.parse.unquote(m_bible.group(1))
                 chap_num = int(m_bible.group(2))
@@ -688,12 +743,12 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
                     self._send_error_json(400, f"Maximum {MAX_CITATIONS_PER_REQ} citation groups", callback, head_only)
                     return
                 aliases = self.lib.cached_work_aliases()
+                budget = ResolveBudget(self.lib)
                 results = []
                 for entry in entries:
                     try:
                         rich_list = parse_rich_citation(entry, extra_works=aliases)
-                        for rc in rich_list:
-                            item = self.lib.resolve_rich(rc, expand_single_line=expand)
+                        for item in budget.resolve(rich_list, expand):
                             if not include_lines:
                                 item = {k: v for k, v in item.items() if k != "lines"}
                             results.append(item)
@@ -716,7 +771,7 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
                 work_param = q1("work").strip()
                 work_ids = [w.strip() for w in work_param.split(",") if w.strip()] if work_param else None
                 tier_param = q1("tier").strip()
-                tiers = [int(t) for t in tier_param.split(",") if t.strip().isdigit()] if tier_param else None
+                tiers = [int(t) for t in tier_param.split(",") if t.strip().isdecimal()] if tier_param else None
                 author = q1("author").strip() or None
                 limit = qint("limit", 20, 1, 100)
                 offset = qint("offset", 0, 0, 500)
@@ -770,6 +825,9 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
                 if not raw_q:
                     self._send_error_json(400, "Missing required query parameter 'q'", callback, head_only)
                     return
+                if len(raw_q) > MAX_CITATION_LEN:
+                    self._send_error_json(400, "Citation is too long", callback, head_only)
+                    return
                 before = qint("before", 8, 0, 50)
                 after = qint("after", 8, 0, 50)
                 try:
@@ -787,6 +845,8 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error_json(404, f"Endpoint not found: {path}", callback, head_only)
+        except (RequestTooLarge, OverflowError) as exc:
+            self._send_error_json(400, self._limit_message(exc), callback, head_only)
         except Exception as exc:
             log.exception("Unhandled error for %s: %s", self.path, exc)
             self._send_error_json(500, "Internal server error", callback, head_only)
@@ -807,6 +867,7 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
             return
 
         aliases = self.lib.cached_work_aliases()
+        budget = ResolveBudget(self.lib)
         response_items: List[Dict[str, Any]] = []
 
         for entry in entries:
@@ -826,7 +887,7 @@ class CSKitAPIHandler(BaseHTTPRequestHandler):
             # If a single pipe-separated entry expanded into multiple comma/semicolon parts
             # (e.g. 'bible 1 Cor 13:4-5, 13'), join their texts cleanly into one legacy item
             # so Pleasant Viewer's data[0] receives the complete passage for that input line!
-            resolved_parts = [self.lib.resolve_rich(rc, expand_single_line=True) for rc in rich_list]
+            resolved_parts = budget.resolve(rich_list, True)
             found_parts = [p for p in resolved_parts if p["found"]]
             if not found_parts:
                 first = resolved_parts[0]

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -228,3 +230,83 @@ def test_v2_works_pages_cite_search_concord_context_lesson(api_server):
     ldata = json.loads(body)
     assert len(ldata["sections"]) == 2
     assert ldata["sections"][0]["readings"][0]["joined_text"] == "freely ye have received, freely give."
+
+
+# --- Limits that keep one request from stalling or exhausting the public service ---
+
+
+def _raw(url: str, payload: bytes) -> bytes:
+    """Send raw bytes on one connection and return everything until the server closes it."""
+    parts = urllib.parse.urlsplit(url)
+    with socket.create_connection((parts.hostname, parts.port), timeout=5) as s:
+        s.sendall(payload)
+        out = b""
+        try:
+            while chunk := s.recv(65536):
+                out += chunk
+        except TimeoutError:
+            pass
+        return out
+
+
+def test_overlong_citation_is_refused_quickly(api_server):
+    for long_ref in ("sh " + "i" * 3000, "sh " + "1" * 3000):
+        q = urllib.parse.quote(long_ref)
+        started = time.monotonic()
+        status, _, body = _get(f"{api_server}/v2/cite?q={q}")
+        assert status == 200
+        assert "too long" in json.loads(body)["results"][0]["error"]
+        _, _, body = _get(f"{api_server}/v1/text.json?citations={q}")
+        assert "too long" in json.loads(body)[0]["error"]
+        assert _get(f"{api_server}/v2/context?q={q}")[0] == 400
+        assert time.monotonic() - started < 1
+
+
+def test_repeated_large_citations_are_capped_but_a_whole_book_is_not(api_server):
+    status, _, body = _get(f"{api_server}/v2/cite?q=" + urllib.parse.quote("Psalms 1-150"))
+    assert status == 200 and len(json.loads(body)["results"][0]["lines"]) == 2461
+    many = urllib.parse.quote("|".join([";".join(["Ps 1-150"] * 10)] * 5))
+    status, _, body = _get(f"{api_server}/v2/cite?q={many}")
+    assert status == 400 and "too much text" in json.loads(body)["error"]
+    status, _, body = _post_json(
+        f"{api_server}/v2/lesson", {"sections": [{"citations": [", ".join(["John 3:16"] * 40)] * 30}]}
+    )
+    assert status == 400 and "too many" in json.loads(body)["error"]
+
+
+def test_bad_lesson_types_and_huge_numbers_get_a_400(api_server):
+    for spec in ({"sections": [{"citations": 5}]}, {"sections": [{"citations": {"a": 1}}]}):
+        assert _post_json(f"{api_server}/v2/lesson", spec)[0] == 400
+    big = "9" * 20
+    assert _get(f"{api_server}/v2/works?tier={big}")[0] == 400
+    assert _get(f"{api_server}/v2/works?tier=%C2%B2")[0] == 200
+    assert _get(f"{api_server}/v2/search?q=love&tier={big}")[0] == 400
+    assert _get(f"{api_server}/v2/cite?q=John+{big}:1")[0] == 400
+    assert _get(f"{api_server}/v2/works/kjv/book/john/{big}")[0] in (400, 404)
+    assert _get(f"{api_server}/v2/works/kjv/book/john/{'9' * 5000}")[0] in (400, 404)
+
+
+def test_unread_body_is_never_parsed_as_the_next_request(api_server):
+    smuggled = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+    for method, path in ((b"POST", b"/nope"), (b"GET", b"/v2/meta"), (b"OPTIONS", b"/")):
+        out = _raw(
+            api_server,
+            method + b" " + path + b" HTTP/1.1\r\nHost: x\r\nContent-Length: "
+            + str(len(smuggled)).encode() + b"\r\n\r\n" + smuggled,
+        )
+        assert out.count(b"HTTP/1.1 ") == 1, (method, out[:200])
+
+
+def test_rate_limit_uses_the_address_apache_appended():
+    if not DB_PATH.exists():
+        pytest.skip("cs-library.db not present")
+    srv = CSKitAPIServer(("127.0.0.1", 0), db_path=DB_PATH, rate_limit_per_min=3)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v2/meta"
+        codes = [_get(url, {"X-Forwarded-For": f"203.0.113.{i}, 198.51.100.7"})[0] for i in range(5)]
+        assert codes == [200, 200, 200, 429, 429]
+        assert _get(url, {"X-Forwarded-For": "198.51.100.8"})[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
